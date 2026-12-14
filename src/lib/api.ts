@@ -77,6 +77,7 @@ export const api = {
   }),
   listProjects: () => request<{ projects: Project[] }>("/api/projects"),
   project: (id: string) => request<{ project: Project; clips: Clip[] }>(`/api/projects/${encodeURIComponent(id)}`),
+  prepareClipZip: (id: string) => request<{ downloadUrl: string }>(`/api/projects/${encodeURIComponent(id)}/clips-zip`, { method: "POST" }),
   createProject: (body: {
     url: string;
     durationSeconds: number;
