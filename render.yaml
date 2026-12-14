@@ -1,0 +1,9 @@
+services:
+  - type: web
+    name: clipgenius-ai-preview
+    runtime: static
+    buildCommand: npm ci && npm run build
+    staticPublishPath: ./dist
+    envVars:
+      - key: VITE_PUBLIC_LANDING_ONLY
+        value: "true"
