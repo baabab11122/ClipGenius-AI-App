@@ -460,7 +460,10 @@ function ClipsPage() {
   const [project, setProject] = useState<Project | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
+  const [zipBusy, setZipBusy] = useState(false);
+  const [zipError, setZipError] = useState("");
   useEffect(() => {
+    setZipError("");
     api.listProjects().then(async ({ projects: all }) => {
       setProjects(all);
       const completed = all.filter((item) => item.status === "completed");
@@ -474,10 +477,29 @@ function ClipsPage() {
     }).catch((err) => setError(err.message)).finally(() => setLoading(false));
   }, [projectId]);
   async function changeProject(id: string) {
-    setSelectedProject(id); setLoading(true); setClips([]); setProject(null); setError("");
+    setSelectedProject(id); setLoading(true); setClips([]); setProject(null); setError(""); setZipError("");
     try { const detail = await api.project(id); setProject(detail.project); setClips(detail.clips); }
     catch (err) { setError(err instanceof Error ? err.message : "Clips ophalen is mislukt."); }
     finally { setLoading(false); }
+  }
+  async function downloadProjectZip() {
+    if (!selectedProject) return;
+    setZipBusy(true);
+    setZipError("");
+    try {
+      const { downloadUrl } = await api.prepareClipZip(selectedProject);
+      const link = document.createElement("a");
+      link.href = downloadUrl;
+      link.download = "";
+      link.rel = "noreferrer";
+      document.body.append(link);
+      link.click();
+      link.remove();
+    } catch (err) {
+      setZipError(err instanceof Error ? err.message : "De ZIP-download kon niet worden gestart.");
+    } finally {
+      setZipBusy(false);
+    }
   }
 
   return <>
@@ -485,7 +507,8 @@ function ClipsPage() {
     {projects.filter((item) => item.status === "completed").length > 1 && <div className="select-project"><label htmlFor="project-choice">Project</label><select id="project-choice" value={selectedProject} onChange={(event) => void changeProject(event.target.value)}>{projects.filter((item) => item.status === "completed").map((item) => <option value={item.id} key={item.id}>{item.source_title || item.source_url}</option>)}</select></div>}
     {error && <Notice tone="error">{error}</Notice>}
     {loading ? <div className="loading-inline"><LoaderCircle size={19} className="spin" /> Clips ophalen…</div> : clips.length ? <>
-      {project && <div className="clip-project-heading"><div><span className="eyebrow">{project.platform.toUpperCase()} · {formatDate(project.created_at)}</span><h2>{project.source_title || "Video project"}</h2><p>{clips.length} werkelijk gerenderde clips · score gebaseerd op transcriptanalyse</p></div><div className="clip-header-stat"><Gauge size={17} /><span>AI-inschatting<br /><b>geen bereikgarantie</b></span></div></div>}
+      {project && <div className="clip-project-heading"><div><span className="eyebrow">{project.platform.toUpperCase()} · {formatDate(project.created_at)}</span><h2>{project.source_title || "Video project"}</h2><p>{clips.length} werkelijk gerenderde clips · score gebaseerd op transcriptanalyse</p></div><div className="clip-project-actions"><div className="clip-header-stat"><Gauge size={17} /><span>AI-inschatting<br /><b>geen bereikgarantie</b></span></div><button className="button button-primary button-small" disabled={zipBusy || !selectedProject} onClick={() => void downloadProjectZip()}>{zipBusy ? <LoaderCircle className="spin" size={14} /> : <Download size={14} />}{zipBusy ? " ZIP voorbereiden…" : ` Download ${clips.length} clips als ZIP`}</button></div></div>}
+      {zipError && <Notice tone="error">{zipError}</Notice>}
       <div className="clip-grid">{clips.map((clip, index) => <ClipCard clip={clip} index={index} key={clip.id} />)}</div>
     </> : !error ? <div className="empty-panel"><div className="empty-art"><div className="empty-film"><Clapperboard size={24} /></div></div><h3>Geen clips beschikbaar</h3><p>Maak een project en voltooi de echte AI-verwerking om clips hier te zien.</p><Link className="button button-primary" to="/new"><Plus size={16} /> Video toevoegen</Link></div> : null}
   </>;
