@@ -1,15 +1,20 @@
 import "dotenv/config";
 import cors from "cors";
 import express, { type NextFunction, type Request, type Response } from "express";
+import { randomUUID } from "node:crypto";
+import { Readable } from "node:stream";
 import { z } from "zod";
-import { analysisQueue, CLIP_BUCKET, getSupabase, missingProcessingConfig, SOURCE_BUCKET } from "./shared.js";
+import { ZipFile } from "yazl";
+import { analysisQueue, CLIP_BUCKET, ensureRedisConnected, getSupabase, missingProcessingConfig, redis, SOURCE_BUCKET } from "./shared.js";
 import { fetchMetadata, parseVideoUrl } from "./providers.js";
-import { redis } from "./shared.js";
+import { clipZipEntryName } from "./zip.js";
 
 const app = express();
 const port = Number(process.env.API_PORT ?? 8787);
 const maxUploadBytes = Number(process.env.MAX_UPLOAD_BYTES ?? 50 * 1024 * 1024);
+const clipZipTokenTtlSeconds = 120;
 const allowedOrigins = (process.env.APP_ORIGIN ?? "http://127.0.0.1:5173").split(",").map((origin) => origin.trim());
+const clipZipGrantSchema = z.object({ projectId: z.string().uuid(), userId: z.string().uuid() });
 
 app.use(cors({ origin: allowedOrigins, credentials: false }));
 app.use(express.json({ limit: "1mb" }));
@@ -163,10 +168,7 @@ app.post("/api/projects/:id/start", authenticate, async (req, res, next) => {
       });
     }
 
-    await redis.connect().catch((err: Error) => {
-      if (!/already connecting|already connected/i.test(err.message)) throw err;
-    });
-    await redis.ping();
+    await ensureRedisConnected();
     const { error: updateError } = await getSupabase()
       .from("projects")
       .update({ status: "queued", progress: 0, error_message: null })
@@ -179,6 +181,192 @@ app.post("/api/projects/:id/start", authenticate, async (req, res, next) => {
       clipDurationSeconds: project.requested_clip_duration,
     }, { jobId: project.id });
     res.status(202).json({ projectId: project.id, status: "queued" });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.post("/api/projects/:id/clips-zip", authenticate, async (req, res, next) => {
+  try {
+    const userId = req.userId;
+    if (!userId) return res.status(401).json({ error: "Meld je aan om deze actie uit te voeren." });
+    const projectId = z.string().uuid().parse(req.params.id);
+    const supabase = getSupabase();
+    const { data: project, error: projectError } = await supabase
+      .from("projects")
+      .select("id,status")
+      .eq("id", projectId)
+      .eq("user_id", userId)
+      .single();
+    if (projectError) {
+      if (projectError.code === "PGRST116") return res.status(404).json({ error: "Project niet gevonden." });
+      throw new Error(`Project ophalen is mislukt: ${projectError.message}`);
+    }
+    if (!project) return res.status(404).json({ error: "Project niet gevonden." });
+    if (project.status !== "completed") return res.status(409).json({ error: "De clips zijn nog niet klaar om te downloaden." });
+
+    const { data: clips, error: clipsError } = await supabase
+      .from("clips")
+      .select("id")
+      .eq("project_id", project.id)
+      .eq("user_id", userId);
+    if (clipsError) throw new Error(`Clips controleren is mislukt: ${clipsError.message}`);
+    if (!clips?.length) return res.status(409).json({ error: "Dit project bevat geen clips om te downloaden." });
+
+    await ensureRedisConnected();
+    const token = randomUUID();
+    const stored = await redis.set(
+      `clip-zip:${token}`,
+      JSON.stringify({ projectId: project.id, userId }),
+      "EX",
+      clipZipTokenTtlSeconds,
+      "NX",
+    );
+    if (stored !== "OK") throw new Error("Een beveiligde ZIP-downloadlink maken is mislukt.");
+    res.status(201).json({ downloadUrl: `/api/clip-zips/${token}` });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.get("/api/clip-zips/:token", async (req, res, next) => {
+  try {
+    const token = z.string().uuid().parse(req.params.token);
+    await ensureRedisConnected();
+    const encodedGrant = await redis.getdel(`clip-zip:${token}`);
+    if (!encodedGrant) return res.status(404).json({ error: "Deze downloadlink is verlopen of al gebruikt." });
+
+    let decodedGrant: unknown;
+    try {
+      decodedGrant = JSON.parse(encodedGrant);
+    } catch {
+      return res.status(404).json({ error: "Deze downloadlink is ongeldig." });
+    }
+    const grantResult = clipZipGrantSchema.safeParse(decodedGrant);
+    if (!grantResult.success) return res.status(404).json({ error: "Deze downloadlink is ongeldig." });
+
+    const { projectId, userId } = grantResult.data;
+    const supabase = getSupabase();
+    const { data: project, error: projectError } = await supabase
+      .from("projects")
+      .select("id,status")
+      .eq("id", projectId)
+      .eq("user_id", userId)
+      .single();
+    if (projectError) {
+      if (projectError.code === "PGRST116") return res.status(404).json({ error: "Project niet gevonden." });
+      throw new Error(`Project ophalen is mislukt: ${projectError.message}`);
+    }
+    if (!project) return res.status(404).json({ error: "Project niet gevonden." });
+    if (project.status !== "completed") return res.status(409).json({ error: "De clips zijn niet meer beschikbaar." });
+
+    const { data: clips, error: clipsError } = await supabase
+      .from("clips")
+      .select("title,storage_path")
+      .eq("project_id", project.id)
+      .eq("user_id", userId)
+      .order("created_at", { ascending: true });
+    if (clipsError) throw new Error(`Clips ophalen is mislukt: ${clipsError.message}`);
+    if (!clips?.length) return res.status(404).json({ error: "Dit project bevat geen clips." });
+
+    const expectedPrefix = `${userId}/${project.id}/`;
+    if (clips.some((clip) => !clip.storage_path.startsWith(expectedPrefix))) {
+      throw new Error("Een clipbestand staat niet in de verwachte privéprojectmap.");
+    }
+
+    const paths = clips.map((clip) => clip.storage_path);
+    const { data: signedData, error: signedError } = await supabase.storage
+      .from(CLIP_BUCKET)
+      .createSignedUrls(paths, 10 * 60);
+    if (signedError) throw new Error(`Beveiligde cliplinks maken is mislukt: ${signedError.message}`);
+
+    const signedByPath = new Map<string, string>();
+    for (const item of signedData ?? []) {
+      if (item.path && item.signedUrl) signedByPath.set(item.path, item.signedUrl);
+    }
+    const entries: Array<{ signedUrl: string; filename: string }> = [];
+    for (const [index, clip] of clips.entries()) {
+      const signedUrl = signedByPath.get(clip.storage_path);
+      if (!signedUrl) throw new Error(`Een downloadlink voor clip ${index + 1} kon niet worden gemaakt.`);
+      entries.push({ signedUrl, filename: clipZipEntryName(index, clip.title) });
+    }
+
+    const zipFile = new ZipFile();
+    let handledError = false;
+    let clientDisconnected = false;
+    let activeController: AbortController | undefined;
+    const handleZipError = (error: Error) => {
+      if (handledError || clientDisconnected) return;
+      handledError = true;
+      console.error(`ZIP-download mislukt: ${error.message}`);
+      activeController?.abort();
+      zipFile.outputStream.unpipe(res);
+      if (res.headersSent) {
+        res.destroy(error);
+      } else {
+        next(error);
+      }
+    };
+
+    zipFile.on("error", handleZipError);
+    zipFile.outputStream.on("error", handleZipError);
+    res.on("close", () => {
+      if (!res.writableEnded) {
+        clientDisconnected = true;
+        activeController?.abort();
+        zipFile.outputStream.unpipe(res);
+      }
+    });
+    res.setHeader("Content-Type", "application/zip");
+    res.setHeader("Content-Disposition", `attachment; filename="clipgenius-${project.id.slice(0, 8)}.zip"`);
+    res.setHeader("Cache-Control", "private, no-store");
+    res.setHeader("Referrer-Policy", "no-referrer");
+    zipFile.outputStream.pipe(res);
+
+    for (const [index, entry] of entries.entries()) {
+      zipFile.addReadStreamLazy(entry.filename, { compress: false }, (callback) => {
+        if (clientDisconnected) {
+          callback(new Error("De client heeft de ZIP-download afgebroken."), Readable.from([]));
+          return;
+        }
+        const controller = new AbortController();
+        activeController = controller;
+        const timeout = setTimeout(() => controller.abort(new Error("Clipdownload is verlopen.")), 10 * 60 * 1000);
+        void fetch(entry.signedUrl, { signal: controller.signal }).then(async (response) => {
+          if (!response.ok || !response.body) {
+            await response.body?.cancel();
+            throw new Error(`Clip ${index + 1} downloaden mislukt (HTTP ${response.status}).`);
+          }
+          const body = response.body;
+          const stream = Readable.from((async function* () {
+            const reader = body.getReader();
+            try {
+              while (true) {
+                const { done, value } = await reader.read();
+                if (done) return;
+                yield value;
+              }
+            } finally {
+              reader.releaseLock();
+            }
+          })());
+          const clearRequest = () => {
+            clearTimeout(timeout);
+            if (activeController === controller) activeController = undefined;
+          };
+          stream.once("end", clearRequest);
+          stream.once("error", clearRequest);
+          stream.once("close", clearRequest);
+          stream.on("error", (error) => zipFile.emit("error", error));
+          callback(null, stream);
+        }).catch((error: unknown) => {
+          clearTimeout(timeout);
+          if (activeController === controller) activeController = undefined;
+          callback(error instanceof Error ? error : new Error("Een clip downloaden is mislukt."), Readable.from([]));
+        });
+      });
+    }
+    zipFile.end();
   } catch (error) {
     next(error);
   }

@@ -21,6 +21,13 @@ export const redis = new IORedis(process.env.REDIS_URL ?? "redis://127.0.0.1:637
   enableOfflineQueue: false,
 });
 
+export async function ensureRedisConnected(): Promise<void> {
+  await redis.connect().catch((error: Error) => {
+    if (!/already connecting|already connected/i.test(error.message)) throw error;
+  });
+  await redis.ping();
+}
+
 export const analysisQueue = new Queue("clip-analysis", {
   connection: redis,
   defaultJobOptions: {
