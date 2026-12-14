@@ -8,9 +8,9 @@ Een Nederlandstalige React-app voor privéprojecten met video waarvoor de gebrui
 - YouTube-, Twitch-VOD- en Kick-VOD-links valideren en metadata ophalen via de beschikbare officiële API's.
 - Een eigen bronbestand uploaden naar private Supabase Storage; projectgegevens en clips blijven aan het account gekoppeld.
 - Transcriptie per audiosegment met tijdcodes, AI-momentselectie, maximum 30 niet-overlappende fragmenten, 9:16-rendering, ondertitels, voortgang en foutstatus.
-- Resultaten afspelen/downloaden en projecten terugvinden op het dashboard.
+- Resultaten afspelen en individueel of als streamende ZIP downloaden; projecten blijven terug te vinden op het dashboard.
 
-Een virality-score is een AI-inschatting op basis van tekst, geen voorspelling of bereikgarantie. Automatische gezichtsvolging en dynamische reframing zijn niet inbegrepen. De clipviewer is op dit moment read-only. ZIP-download, geavanceerde clipbewerking, publicatie-integraties en facturering zijn nog niet aangesloten.
+Een virality-score is een AI-inschatting op basis van tekst, geen voorspelling of bereikgarantie. Automatische gezichtsvolging en dynamische reframing zijn niet inbegrepen. De clipviewer is op dit moment read-only. Geavanceerde clipbewerking, publicatie-integraties en facturering zijn nog niet aangesloten. ZIP-downloads worden door de API gestreamd; daarvoor is een werkende Redis-verbinding nodig voor een eenmalige, tijdelijke downloadlink.
 
 ## Vereisten
 
@@ -55,7 +55,7 @@ De `render.yaml` publiceert een statische, gratis preview. In deze modus zijn aa
 ## Architectuur en gegevens
 
 - `src/`: React/Vite-interface, aanmelden, uploads en projectstatus.
-- `api/server.ts`: Express API, URL/provider-validatie, Supabase-projecten en enqueue.
+- `api/server.ts`: Express API, URL/provider-validatie, Supabase-projecten, enqueue en geautoriseerde ZIP-streams.
 - `api/worker.ts`: downloaden uit private storage, FFprobe, Whisper-segmenten, GPT-momentselectie, FFmpeg-rendering en opslaan van clipbestanden.
 - `supabase/migrations/`: tabellen, private buckets en row-level-security policies.
 
